@@ -5,8 +5,6 @@ PACKAGES ?= $(shell $(GO) list ./...)
 VETPACKAGES ?= $(shell $(GO) list ./... | grep -v /examples/)
 GOFILES := $(shell find . -name "*.go")
 VERSION := $(shell grep 'const VERSION =' share/const.go |awk '{print $$4}' |sed 's/\"//g')
-COMMIT := $(shell git log | head -n 1 | awk '{print substr($$2, 0, 12)}')
-NOW := $(shell date +"%FT%T%z")
 OS := $(shell uname)
 
 # ROOT_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
@@ -28,8 +26,31 @@ TESTFOLDER_WORKSPACE := $(shell $(GO) list ./workspace/...)
 # gRPC tests
 TESTFOLDER_GRPC := $(shell $(GO) list ./grpc/...)
 TESTTAGS ?= ""
+# CUI 仓库路径（用于读取 CUI 的 commit，可用 make CUI_REPO=... 覆盖）
+CUI_REPO ?= /home/project/yaocodes/cui-v1.0
+# CUI 构建指纹（commit + 工作区改动），编译后记录到 dist/.cui-stamp
+# make build 用它判断 CUI 自上次全量编译后是否发生变化
+CUI_STAMP := dist/.cui-stamp
+CUI_FINGERPRINT = $$(cd "$(CUI_REPO)" 2>/dev/null && { git rev-parse --short=12 HEAD; git status --porcelain; git diff HEAD; } | sha1sum | cut -c1-12)
 
 # TESTWIDGETS := $(shell $(GO) list ./widgets/...)
+
+# 打包时动态刷新版本信息（commit + 构建时间）
+# 在 recipe 执行时实时求值，且覆盖 const.go 中的任意旧值（不要求是 "DEV"）
+# 可选: make version-stamp BUILD_SUFFIX=-debug
+BUILD_SUFFIX ?=
+.PHONY: version-stamp
+version-stamp:
+	@NOW=$$(date +"%FT%T%z")"$(BUILD_SUFFIX)"; \
+	YAO_COMMIT=$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown); \
+	CUI_PATH="$(CUI_REPO)"; \
+	if [ ! -d "$$CUI_PATH/.git" ]; then CUI_PATH="../cui-v1.0"; fi; \
+	CUI_COMMIT=$$(git -C "$$CUI_PATH" rev-parse --short=12 HEAD 2>/dev/null || echo unknown); \
+	sed -i.tmp -E "s|^(const PRVERSION = \")[^\"]*(\")|\1$$YAO_COMMIT-$$NOW\2|" share/const.go; \
+	sed -i.tmp -E "s|^(const PRCUI = \")[^\"]*(\")|\1$$CUI_COMMIT-$$NOW\2|" share/const.go; \
+	rm -f share/const.go.tmp; \
+	echo "  PRVERSION = $$YAO_COMMIT-$$NOW"; \
+	echo "  PRCUI     = $$CUI_COMMIT-$$NOW"
 
 # Unit Test (all tests)
 .PHONY: unit-test
@@ -524,7 +545,7 @@ artifacts-linux: clean
 	export NODE_ENV=production
 # 	rm -f ../cui-v1.0/pnpm-lock.yaml
 #	echo "BASE=__yao_admin_root" > /home/project/yaocodes/cui-v1.0/packages/cui/.env
-	cd /home/project/yaocodes/cui-v1.0 && pnpm install --no-frozen-lockfile && pnpm run build
+	cd $(CUI_REPO) && pnpm install --no-frozen-lockfile && pnpm run build
 
 #	Init Application
 	cd /home/project/yaocodes/yao/
@@ -552,19 +573,18 @@ artifacts-linux: clean
 #   ** new repository: https://github.com/YaoApp/cui.git **
 	mkdir -p .tmp/data/cui
 	cp -r ./ui .tmp/data/ui
-	cp -r /home/project/yaocodes/cui-v1.0/packages/cui/dist .tmp/data/cui/v1.0
+	cp -r $(CUI_REPO)/packages/cui/dist .tmp/data/cui/v1.0
 	cd /home/project/yaocodes/yao/
 	
 	cp -r ../yao-init .tmp/data/init
 	cp -r yao .tmp/data/
 	cp -r sui/libsui .tmp/data/
 	go-bindata -fs -pkg data -o data/bindata.go -prefix ".tmp/data/" .tmp/data/...
-	rm -rf .tmp/data
+	rm -rf .tmp
 
-#	Replace PRVERSION
-	sed -ie "s/const PRVERSION = \"DEV\"/const PRVERSION = \"${COMMIT}-${NOW}\"/g" share/const.go
-	@CUI_COMMIT=$$(cd /home/project/yaocodes/cui-v1.0 && git log | head -n 1 | awk '{print substr($$2, 0, 12)}') && \
-	sed -ie "s/const PRCUI = \"DEV\"/const PRCUI = \"$$CUI_COMMIT-${NOW}\"/g" share/const.go
+#	Replace PRVERSION / PRCUI
+	cp -f share/const.go share/const.go.bak
+	$(MAKE) --no-print-directory version-stamp
 	cd /home/project/yaocodes/yao/
 #   Making artifacts - dev builds (full debug symbols, ~158M)
 	mkdir -p dist
@@ -596,9 +616,9 @@ artifacts-linux: clean
 	ls -l dist/release/
 	dist/release/yao-${VERSION}-unstable-linux-amd64 version
 
-# 	Reset const 
-#	cp -f share/const.goe share/const.go
-#	rm -f share/const.goe
+# 	Reset const
+	cp -f share/const.go.bak share/const.go
+	rm -f share/const.go.bak
 
 # make artifacts-macos
 .PHONY: artifacts-macos
@@ -609,8 +629,8 @@ artifacts-macos: clean
 #	Building CUI v1.0
 	export NODE_ENV=production
 #   rm -f ../cui-v1.0/pnpm-lock.yaml
-	echo "BASE=__yao_admin_root" > ../cui-v1.0/packages/cui/.env
-	cd ../cui-v1.0 && pnpm install --no-frozen-lockfile && pnpm run build
+	echo "BASE=__yao_admin_root" > $(CUI_REPO)/packages/cui/.env
+	cd $(CUI_REPO) && pnpm install --no-frozen-lockfile && pnpm run build
 
 #	Init Application
 	cd ../yao-init && rm -rf .git
@@ -628,17 +648,16 @@ artifacts-macos: clean
 #	Packing
 	mkdir -p .tmp/data/cui
 	cp -r ./ui .tmp/data/ui
-	cp -r ../cui-v1.0/packages/cui/dist .tmp/data/cui/v1.0
+	cp -r $(CUI_REPO)/packages/cui/dist .tmp/data/cui/v1.0
 	cp -r ../yao-init .tmp/data/init
 	cp -r yao .tmp/data/
 	cp -r sui/libsui .tmp/data/
 	go-bindata -fs -pkg data -o data/bindata.go -prefix ".tmp/data/" .tmp/data/...
-	rm -rf .tmp/data
+	rm -rf .tmp
 
-#	Replace PRVERSION
-	sed -ie "s/const PRVERSION = \"DEV\"/const PRVERSION = \"${COMMIT}-${NOW}\"/g" share/const.go
-	@CUI_COMMIT=$$(cd ../cui-v1.0 && git log | head -n 1 | awk '{print substr($$2, 0, 12)}') && \
-	sed -ie "s/const PRCUI = \"DEV\"/const PRCUI = \"$$CUI_COMMIT-${NOW}\"/g" share/const.go
+#	Replace PRVERSION / PRCUI
+	cp -f share/const.go share/const.go.bak
+	$(MAKE) --no-print-directory version-stamp
 
 #   Making artifacts - dev builds (full debug symbols)
 	mkdir -p dist
@@ -656,6 +675,10 @@ artifacts-macos: clean
 	ls -l dist/release/
 	dist/release/yao-${VERSION}-unstable-darwin-amd64 version
 
+# 	Reset const
+	cp -f share/const.go.bak share/const.go
+	rm -f share/const.go.bak
+
 
 .PHONY: debug
 debug: clean
@@ -669,8 +692,9 @@ debug: clean
 #	rm -rf .tmp/data
 
 
-#	Replace PRVERSION
-	sed -ie "s/const PRVERSION = \"DEV\"/const PRVERSION = \"${COMMIT}-${NOW}-debug\"/g" share/const.go
+#	Replace PRVERSION / PRCUI
+	cp -f share/const.go share/const.go.bak
+	$(MAKE) --no-print-directory version-stamp BUILD_SUFFIX=-debug
 
 #   Making artifacts
 	mkdir -p dist
@@ -678,8 +702,8 @@ debug: clean
 	chmod +x  dist/release/yao-debug
 
 # 	Reset const 
-	cp -f share/const.goe share/const.go
-	rm -f share/const.goe
+	cp -f share/const.go.bak share/const.go
+	rm -f share/const.go.bak
 
 # make prepare (build CUI, yao-init, bindata - shared by release and prod)
 .PHONY: prepare
@@ -687,19 +711,11 @@ prepare: clean
 	mkdir -p dist/release
 	mkdir .tmp
 
-#	Building CUI v0.9
-	mkdir -p .tmp/cui/v0.9/dist
-	echo "CUI v0.9" > .tmp/cui/v0.9/dist/index.html
-
-#	Building CUI v1.0
-#   ** CUI will be renamed to CUI in the feature. and move to the new repository. **
-#   ** new repository: https://github.com/YaoApp/cui.git **
+#	Building CUI v1.0（在 CUI 源码目录内构建，只把 dist 产物拷到 .tmp）
 	export NODE_ENV=production
-	git clone https://github.com/YaoApp/cui.git .tmp/cui/v1.0
-# 	cd .tmp/cui/v1.0 && git checkout 5002c3fded585aaa69a4366135b415ea3234964e
-	echo "BASE=__yao_admin_root" > .tmp/cui/v1.0/packages/cui/.env
-	cd .tmp/cui/v1.0 && pnpm install --no-frozen-lockfile && pnpm run build
-	CUI_COMMIT=$$(cd .tmp/cui/v1.0 && git rev-parse --short HEAD)
+	@test -d "$(CUI_REPO)/.git" || { echo "CUI 源码目录不存在: $(CUI_REPO)"; exit 1; }
+	echo "BASE=__yao_admin_root" > $(CUI_REPO)/packages/cui/.env
+	cd $(CUI_REPO) && pnpm install --no-frozen-lockfile && pnpm run build
 
 #	Checkout init
 	git clone https://github.com/YaoApp/yao-init.git .tmp/yao-init
@@ -724,20 +740,18 @@ prepare: clean
 
 #	Packing
 	cp -f data/bindata.go data/bindata.go.bak
-	mkdir -p .tmp/data/cui
+	mkdir -p .tmp/data/cui/v0.9
 	cp -r ./ui .tmp/data/ui
 	cp -r ./yao .tmp/data/yao
 	cp -r ./sui/libsui .tmp/data/libsui
-	cp -r .tmp/cui/v0.9/dist .tmp/data/cui/v0.9
-	cp -r .tmp/cui/v1.0/packages/cui/dist .tmp/data/cui/v1.0
+	echo "CUI v0.9" > .tmp/data/cui/v0.9/index.html
+	cp -r $(CUI_REPO)/packages/cui/dist .tmp/data/cui/v1.0
 	cp -r .tmp/yao-init .tmp/data/init
 	go-bindata -fs -pkg data -o data/bindata.go -prefix ".tmp/data/" .tmp/data/...
 
-#	Replace PRVERSION
+#	Replace PRVERSION / PRCUI
 	cp -f share/const.go share/const.go.bak
-	sed -ie "s/const PRVERSION = \"DEV\"/const PRVERSION = \"${COMMIT}-${NOW}\"/g" share/const.go
-	@CUI_COMMIT=$$(cd .tmp/cui/v1.0 && git log | head -n 1 | awk '{print substr($$2, 0, 12)}') && \
-	sed -ie "s/const PRCUI = \"DEV\"/const PRCUI = \"$$CUI_COMMIT-${NOW}\"/g" share/const.go
+	$(MAKE) --no-print-directory version-stamp CUI_REPO=$(CUI_REPO)
 
 # make release (development build only, ~158M)
 .PHONY: release
@@ -859,65 +873,81 @@ release-all: prepare
 	@echo "  dist/release/yao-prod version --all"
 
 
+# make linux-release (全量编译，等价于 build-full)
 .PHONY: linux-release
-linux-release: clean
-	mkdir -p dist/release
-	mkdir .tmp
+linux-release: build-full
 
-#	Building CUI v1.0
-	export NODE_ENV=production
-# 	rm -f ../cui-v1.0/pnpm-lock.yaml
-#	echo "BASE=__yao_admin_root" > /home/project/yaocodes/cui-v1.0/packages/cui/.env
-	cd /home/project/yaocodes/cui-v1.0 && pnpm install --no-frozen-lockfile && pnpm run build
+# make build-full (全量编译：CUI + 静态资源 + Go)
+#   1. 在 $(CUI_REPO) 源码目录编译 CUI，只把 dist 产物拷到 .tmp，不在 yao 目录留源码
+#   2. 生成 bindata（CUI / UI / SUI / init 一起嵌入）
+#   3. 注入版本信息并编译 Go
+#   4. 清理 .tmp，记录 CUI 指纹（供 make build 判断 CUI 是否变化）
+.PHONY: build-full
+build-full:
+	@test -d "$(CUI_REPO)/.git" || { echo "CUI 源码目录不存在: $(CUI_REPO)"; exit 1; }
+	mkdir -p dist/release .tmp
 
-#	Init Application
-	cd /home/project/yaocodes/yao/
-	cd ../yao-init && rm -rf .git
-	cd ../yao-init && rm -rf .gitignore
-	cd ../yao-init && rm -rf LICENSE
-#	cd ../yao-init rm -rf README.md
+#	1. 编译 CUI（在源码目录内构建）
+	$(MAKE) --no-print-directory build-cui
 
-#	Switch .env login URLs from dev mode (__yao_admin_root) to release mode (dashboard)
-	sed -i.bak 's|AFTER_LOGIN_SUCCESS_URL="/__yao_admin_root/|# AFTER_LOGIN_SUCCESS_URL="/__yao_admin_root/|g' ../yao-init/.env
-	sed -i.bak 's|AFTER_LOGIN_FAILURE_URL="/__yao_admin_root/|# AFTER_LOGIN_FAILURE_URL="/__yao_admin_root/|g' ../yao-init/.env
-	sed -i.bak 's|# AFTER_LOGIN_SUCCESS_URL="/dashboard/|AFTER_LOGIN_SUCCESS_URL="/dashboard/|g' ../yao-init/.env
-	sed -i.bak 's|# AFTER_LOGIN_FAILURE_URL="/dashboard/|AFTER_LOGIN_FAILURE_URL="/dashboard/|g' ../yao-init/.env
-	rm -f ../yao-init/.env.bak
-
-#   Yao Builder
-#   Remove Yao Builder - DUI PageBuilder component will provide online design for pure HTML pages or SUI pages in the future.
-#	mkdir -p .tmp/data/builder
-#	curl -o .tmp/yao-builder-latest.tar.gz https://release-sv.yaoapps.com/archives/yao-builder-latest.tar.gz
-#	tar -zxvf .tmp/yao-builder-latest.tar.gz -C .tmp/data/builder
-#	rm -rf .tmp/yao-builder-latest.tar.gz
-
-#	Packing
-#   ** CUI will be renamed to CUI in the feature. and move to the new repository. **
-#   ** new repository: https://github.com/YaoApp/cui.git **
-	mkdir -p .tmp/data/cui
+#	2. 打包静态资源，生成 bindata
+	mkdir -p .tmp/data/cui/v0.9
+	echo "CUI v0.9" > .tmp/data/cui/v0.9/index.html
+	cp -r $(CUI_REPO)/packages/cui/dist .tmp/data/cui/v1.0
 	cp -r ./ui .tmp/data/ui
-	cp -r /home/project/yaocodes/cui-v1.0/packages/cui/dist .tmp/data/cui/v1.0
-	cd /home/project/yaocodes/yao/
-	
+	cp -r ./yao .tmp/data/yao
+	cp -r ./sui/libsui .tmp/data/libsui
 	cp -r ../yao-init .tmp/data/init
-	cp -r yao .tmp/data/
-	cp -r sui/libsui .tmp/data/
+	rm -rf .tmp/data/init/.git .tmp/data/init/.gitignore .tmp/data/init/LICENSE .tmp/data/init/README.md
+#	Switch .env login URLs from dev mode (__yao_admin_root) to release mode (dashboard)
+	sed -i 's|AFTER_LOGIN_SUCCESS_URL="/__yao_admin_root/|# AFTER_LOGIN_SUCCESS_URL="/__yao_admin_root/|g' .tmp/data/init/.env
+	sed -i 's|AFTER_LOGIN_FAILURE_URL="/__yao_admin_root/|# AFTER_LOGIN_FAILURE_URL="/__yao_admin_root/|g' .tmp/data/init/.env
+	sed -i 's|# AFTER_LOGIN_SUCCESS_URL="/dashboard/|AFTER_LOGIN_SUCCESS_URL="/dashboard/|g' .tmp/data/init/.env
+	sed -i 's|# AFTER_LOGIN_FAILURE_URL="/dashboard/|AFTER_LOGIN_FAILURE_URL="/dashboard/|g' .tmp/data/init/.env
 	go-bindata -fs -pkg data -o data/bindata.go -prefix ".tmp/data/" .tmp/data/...
-	rm -rf .tmp/data
-	rm -rf .tmp/cui
 
-#   Making artifacts
-	mkdir -p dist
+#	3. 注入版本信息，编译 Go
+	cp -f share/const.go share/const.go.bak
+	$(MAKE) --no-print-directory version-stamp
 	CGO_ENABLED=1 CGO_LDFLAGS="-static" go build -v -o dist/release/yao
-	chmod +x  dist/release/yao
+	chmod +x dist/release/yao
+	cp -f share/const.go.bak share/const.go
+	rm -f share/const.go.bak
+
+#	4. 清理临时目录，记录 CUI 指纹
+	rm -rf .tmp
+	@mkdir -p dist
+	@echo "$(CUI_FINGERPRINT)" > $(CUI_STAMP)
+	@echo "Done: dist/release/yao"
+
+# make build-cui (仅编译 CUI，在源码目录内构建)
+.PHONY: build-cui
+build-cui:
+	@test -d "$(CUI_REPO)/.git" || { echo "CUI 源码目录不存在: $(CUI_REPO)"; exit 1; }
+	export NODE_ENV=production
+	echo "BASE=__yao_admin_root" > $(CUI_REPO)/packages/cui/.env
+	cd $(CUI_REPO) && pnpm install --no-frozen-lockfile && pnpm run build
+
+# make build (仅编译 Go，CUI 无变化时使用)
+# 复用 data/bindata.go 里已嵌入的资源；CUI 有改动请用 make build-full
+.PHONY: build
+build:
+	@if [ ! -f "$(CUI_STAMP)" ]; then \
+		echo "提示: 尚未全量编译过，资源来自 data/bindata.go；需要最新 CUI 请执行 make build-full"; \
+	elif [ "$$(cat $(CUI_STAMP))" != "$(CUI_FINGERPRINT)" ]; then \
+		echo "提示: CUI 自上次全量编译后有变化，本次不会更新 CUI；需要更新请执行 make build-full"; \
+	fi
+	mkdir -p dist/release
+	cp -f share/const.go share/const.go.bak
+	$(MAKE) --no-print-directory version-stamp
+	CGO_ENABLED=1 CGO_LDFLAGS="-static" go build -v -o dist/release/yao
+	chmod +x dist/release/yao
+	cp -f share/const.go.bak share/const.go
+	rm -f share/const.go.bak
 
 # make clean
 .PHONY: clean
-clean: 
+clean:
 	rm -rf ./tmp
 	rm -rf .tmp
 	rm -rf dist
-build:
-	rm -rf dist/release/yao
-	CGO_ENABLED=1 CGO_LDFLAGS="-static" go build -v -o dist/release/yao
-	chmod +x  dist/release/yao
